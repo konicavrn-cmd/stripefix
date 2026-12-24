@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StripeFix</string>
+    <string name="hint">Нажмите кнопку и МЕДЛЕННО сдвигайте телефон в сторону, пока идет серия снимков</string>
+    <string name="shoot">Снять серию</string>
+    <string name="processing">Склейка кадров: выравнивание + медиана…</string>
+</resources>

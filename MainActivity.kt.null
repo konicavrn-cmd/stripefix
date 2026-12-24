@@ -1,0 +1,354 @@
+package ru.nik.stripefix
+
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Log
+import android.view.View
+import android.widget.Button
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.opencv.android.OpenCVLoader
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.TermCriteria
+import org.opencv.imgproc.Imgproc
+import java.io.ByteArrayInputStream
+import kotlin.coroutines.resume
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var shootButton: Button
+    private lateinit var progress: ProgressBar
+    private lateinit var hintText: TextView
+
+    private var imageCapture: ImageCapture? = null
+    private var busy = false
+
+    companion object {
+        private const val TAG = "StripeFix"
+        private const val FRAMES = 7           // сколько кадров в серии
+        private const val SHOT_DELAY_MS = 350L // пауза между кадрами
+        private const val MAX_WIDTH = 1600     // рабочее разрешение (память/скорость)
+        private const val ECC_WIDTH = 512      // разрешение для выравнивания
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        previewView = findViewById(R.id.previewView)
+        shootButton = findViewById(R.id.shootButton)
+        progress = findViewById(R.id.progress)
+        hintText = findViewById(R.id.hintText)
+
+        if (!OpenCVLoader.initLocal()) {
+            Log.e(TAG, "OpenCV init failed")
+            Toast.makeText(this, "Ошибка инициализации OpenCV", Toast.LENGTH_LONG).show()
+        }
+
+        if (checkSelfPermission(android.Manifest.permission.CAMERA)
+            == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            startCamera()
+        } else {
+            requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 10)
+        }
+
+        shootButton.setOnClickListener { captureSeries() }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 10 && grantResults.firstOrNull() ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) startCamera()
+    }
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val provider = future.get()
+            val preview = Preview.Builder().build()
+                .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+            imageCapture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .build()
+            try {
+                provider.unbindAll()
+                provider.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "bind failed", e)
+            }
+        }, androidx.core.content.ContextCompat.getMainExecutor(this))
+    }
+
+    private fun captureSeries() {
+        if (busy) return
+        val capture = imageCapture ?: return
+        busy = true
+        shootButton.isEnabled = false
+        progress.visibility = View.VISIBLE
+
+        lifecycleScope.launch(Dispatchers.Default) {
+            val frames = ArrayList<Bitmap>(FRAMES)
+            try {
+                for (i in 0 until FRAMES) {
+                    val bmp = captureOne(capture)
+                    if (bmp != null) frames.add(bmp)
+                    withContext(Dispatchers.Main) {
+                        hintText.text =
+                            "Кадр ${frames.size}/$FRAMES — продолжайте медленно двигать телефон в сторону"
+                    }
+                    delay(SHOT_DELAY_MS)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "capture failed", e)
+            }
+
+            if (frames.size >= 3) {
+                withContext(Dispatchers.Main) {
+                    hintText.text = getString(R.string.processing)
+                }
+                val result = withContext(Dispatchers.Default) { mergeFrames(frames) }
+                if (result != null) {
+                    saveBitmap(result)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Готово! Сохранено в Галерею",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Слишком мало кадров", Toast.LENGTH_LONG).show()
+                }
+            }
+
+            frames.forEach { it.recycle() }
+            withContext(Dispatchers.Main) {
+                progress.visibility = View.GONE
+                shootButton.isEnabled = true
+                hintText.text = getString(R.string.hint)
+                busy = false
+            }
+        }
+    }
+
+    private suspend fun captureOne(capture: ImageCapture): Bitmap? =
+        suspendCancellableCoroutine { cont ->
+            capture.takePicture(
+                androidx.core.content.ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        try {
+                            val plane = image.planes[0]
+                            val bytes = ByteArray(plane.buffer.remaining())
+                            plane.buffer.get(bytes)
+                            image.close()
+                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                ?: run { cont.resume(null); return }
+                            val bmp = fixOrientation(decoded, bytes)
+                            cont.resume(bmp)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "decode error", e)
+                            image.close()
+                            cont.resume(null)
+                        }
+                    }
+                    override fun onError(exception: ImageCaptureException) {
+                        Log.e(TAG, "shot error", exception)
+                        cont.resume(null)
+                    }
+                }
+            )
+        }
+
+    private fun fixOrientation(bmp: Bitmap, jpegBytes: ByteArray): Bitmap {
+        val exif = ExifInterface(ByteArrayInputStream(jpegBytes))
+        val angle = when (
+            exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        ) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> return bmp
+        }
+        val m = Matrix().apply { postRotate(angle) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated != bmp) bmp.recycle()
+        return rotated
+    }
+
+    /**
+     * Выравнивание серии кадров и покадровая медиана.
+     * Полосы матрицы сидят на фиксированных пикселях сенсора; после сдвига
+     * телефона одна и та же точка сцены оказывается на разных пикселях,
+     * и медиана по кадрам заменяет "битые" значения здоровыми.
+     */
+    private fun mergeFrames(frames: List<Bitmap>): Bitmap? {
+        val n = frames.size
+        val w0 = frames[0].width
+        val h0 = frames[0].height
+        val scale0 = MAX_WIDTH.toDouble() / w0
+        val w = (w0 * scale0).toInt()
+        val h = (h0 * scale0).toInt()
+
+        val mats = ArrayList<Mat>(n)
+        val smallGray = ArrayList<Mat>(n)
+        try {
+            // 1. Приводим кадры к рабочему размеру, RGBA -> BGR
+            for (bmp in frames) {
+                val scaled = if (bmp.width != w || bmp.height != h)
+                    Bitmap.createScaledBitmap(bmp, w, h, true) else bmp
+                val rgba = Mat()
+                org.opencv.android.Utils.bitmapToMat(scaled, rgba)
+                val bgr = Mat()
+                Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+                rgba.release()
+                mats.add(bgr)
+                if (scaled != bmp) scaled.recycle()
+            }
+
+            // 2. Маленькие размытые grayscale-версии для выравнивания
+            val eccScale = ECC_WIDTH.toDouble() / w
+            for (m in mats) {
+                val g = Mat()
+                Imgproc.cvtColor(m, g, Imgproc.COLOR_BGR2GRAY)
+                val s = Mat()
+                Imgproc.resize(g, s, org.opencv.core.Size(w * eccScale, h * eccScale))
+                Imgproc.GaussianBlur(s, s, org.opencv.core.Size(5.0, 5.0), 0.0)
+                g.release()
+                smallGray.add(s)
+            }
+
+            // 3. Сдвиг каждого кадра относительно первого (ECC, трансляция)
+            val shifts = Array(n) { org.opencv.core.Point(0.0, 0.0) }
+            val criteria = TermCriteria(
+                TermCriteria.MAX_ITER + TermCriteria.EPS, 60, 1.0e-5
+            )
+            for (i in 1 until n) {
+                val warp = Mat.eye(2, 3, CvType.CV_32F)
+                try {
+                    Imgproc.findTransformECC(
+                        smallGray[0], smallGray[i], warp,
+                        Imgproc.MOTION_TRANSLATION, criteria
+                    )
+                    shifts[i] = org.opencv.core.Point(
+                        warp.get(0, 2)[0] / eccScale,
+                        warp.get(1, 2)[0] / eccScale
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "ECC failed for frame $i, shift=0", e)
+                }
+            }
+
+            // 4. Накладываем найденный сдвиг на полноразмерные кадры
+            val aligned = ArrayList<Mat>(n)
+            for (i in 0 until n) {
+                val out = Mat()
+                val m = Mat.zeros(2, 3, CvType.CV_64F)
+                m.put(0, 0, 1.0, 0.0, -shifts[i].x)
+                m.put(1, 0, 0.0, 1.0, -shifts[i].y)
+                Imgproc.warpAffine(
+                    mats[i], out, m, mats[i].size(),
+                    Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE
+                )
+                aligned.add(out)
+                m.release()
+            }
+
+            // 5. Покадровая медиана по каналам BGR
+            val result = Mat.zeros(h, w, CvType.CV_8UC3)
+            val chanTargets = ArrayList<Mat>()
+            Core.split(result, chanTargets)
+            val chanBuf = Array(n) { ByteArray(w * h) }
+            val window = ByteArray(n)
+            for (c in 0..2) {
+                for (i in 0 until n) {
+                    val one = ArrayList<Mat>()
+                    Core.split(aligned[i], one)
+                    one[c].get(0, 0, chanBuf[i])
+                    one.forEach { it.release() }
+                }
+                val outBuf = ByteArray(w * h)
+                for (p in 0 until w * h) {
+                    for (i in 0 until n) window[i] = chanBuf[i][p]
+                    window.sort()
+                    outBuf[p] = window[n / 2]
+                }
+                chanTargets[c].put(0, 0, outBuf)
+            }
+            Core.merge(chanTargets, result)
+            chanTargets.forEach { it.release() }
+
+            // 6. Результат в Bitmap
+            val rgbaOut = Mat()
+            Imgproc.cvtColor(result, rgbaOut, Imgproc.COLOR_BGR2RGBA)
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            org.opencv.android.Utils.matToBitmap(rgbaOut, out)
+            rgbaOut.release()
+            result.release()
+            aligned.forEach { it.release() }
+            return out
+        } catch (e: Exception) {
+            Log.e(TAG, "merge failed", e)
+            return null
+        } finally {
+            mats.forEach { it.release() }
+            smallGray.forEach { it.release() }
+        }
+    }
+
+    private fun saveBitmap(bmp: Bitmap) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "stripefix_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/StripeFix")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return
+        contentResolver.openOutputStream(uri)?.use {
+            bmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+        }
+    }
+}
